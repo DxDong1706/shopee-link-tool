@@ -17,16 +17,46 @@ export interface ReplaceResult {
   replacements: ReplacementPair[];
 }
 
+export interface UserProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface HistoryEntry {
   id: string;
+  userId?: string;
+  title: string;
   createdAt: string;
   originalContent: string;
   oldLinks: string[];
   newLinks: string[];
   resultContent: string;
+  pendingSync?: boolean;
 }
 
-export type AppTab = "replace" | "extract" | "history";
+export interface SavedPost {
+  id: string;
+  userId?: string;
+  title: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+  pendingSync?: boolean;
+}
+
+export interface ReplaceDraft {
+  title: string;
+  originalContent: string;
+  newLinksRaw: string;
+  updatedAt: string;
+}
+
+export type SyncStatus = "idle" | "syncing" | "synced" | "offline" | "error";
+
+export type AppTab = "replace" | "extract" | "history" | "saved" | "account";
 
 export type ToastVariant = "success" | "error" | "info";
 

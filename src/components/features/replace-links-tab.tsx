@@ -1,10 +1,11 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
+  BookmarkPlus,
   Calculator,
   Check,
   CheckCircle2,
@@ -13,12 +14,19 @@ import {
   FileText,
   Link2,
   ListChecks,
+  Loader2,
   RefreshCw,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import type { ExtractedLink, ReplaceResult, ToastVariant } from "@/types/link-tool";
+import type {
+  ExtractedLink,
+  HistoryEntry,
+  ReplaceResult,
+  SavedPost,
+  ToastVariant,
+} from "@/types/link-tool";
 import {
   extractUrlsWithSpans,
   formatLinksForClipboard,
@@ -27,6 +35,7 @@ import {
   replaceLinksInOrder,
   updateExtractedLink,
 } from "@/lib/url-processor";
+import { clearDraft, loadDraft, saveDraft } from "@/lib/offline-sync";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,13 +44,24 @@ import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
+export interface ReplaceLoadRequest {
+  nonce: number;
+  title: string;
+  originalContent: string;
+  newLinksRaw?: string;
+}
+
 interface ReplaceLinksTabProps {
+  userId: string;
+  loadRequest: ReplaceLoadRequest | null;
   onSaveHistory: (data: {
+    title: string;
     originalContent: string;
     oldLinks: string[];
     newLinks: string[];
     resultContent: string;
-  }) => void;
+  }) => Promise<HistoryEntry>;
+  onSaveAsPost: (title: string, content: string) => Promise<SavedPost | null>;
   onNotify: (variant: ToastVariant, title: string, description?: string) => void;
 }
 
@@ -58,7 +78,14 @@ const SAMPLE_SHOPEE_POST = `🔥 DEAL HOT SHOPEE 12H TRƯA NAY 🔥
 
 Nhanh tay kẻo hết mã nha cả nhà ❤️`;
 
-export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProps) {
+export function ReplaceLinksTab({
+  userId,
+  loadRequest,
+  onSaveHistory,
+  onSaveAsPost,
+  onNotify,
+}: ReplaceLinksTabProps) {
+  const [sessionTitle, setSessionTitle] = useState("");
   const [originalContent, setOriginalContent] = useState("");
   const [extractedSnapshot, setExtractedSnapshot] = useState<string | null>(null);
   const [oldLinks, setOldLinks] = useState<ExtractedLink[]>([]);
@@ -70,8 +97,66 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
   const [newLinksRaw, setNewLinksRaw] = useState("");
   const [replaceResult, setReplaceResult] = useState<ReplaceResult | null>(null);
   const [previewMode, setPreviewMode] = useState<"content" | "mapping">("content");
+  const [savingResult, setSavingResult] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+
+  const draftHydratedRef = useRef(false);
+  const [appliedLoadNonce, setAppliedLoadNonce] = useState<number | null>(null);
 
   const { copiedKey, copy } = useCopyFeedback();
+
+  // Apply external load requests (reopening a history item or loading a saved post)
+  if (loadRequest && loadRequest.nonce !== appliedLoadNonce) {
+    setAppliedLoadNonce(loadRequest.nonce);
+    setSessionTitle(loadRequest.title);
+    setOriginalContent(loadRequest.originalContent);
+    const found = extractUrlsWithSpans(loadRequest.originalContent);
+    setOldLinks(found);
+    setExtractedSnapshot(loadRequest.originalContent);
+    setHasExtractedOnce(true);
+    setEditingId(null);
+    setNewLinksRaw(loadRequest.newLinksRaw ?? "");
+    setReplaceResult(null);
+  }
+
+  // Restore local draft asynchronously after mount so SSR HTML stays identical
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const draft = loadDraft(userId);
+      if (draft && (draft.originalContent || draft.newLinksRaw || draft.title)) {
+        setSessionTitle(draft.title);
+        setOriginalContent(draft.originalContent);
+        setNewLinksRaw(draft.newLinksRaw);
+        if (draft.originalContent.trim()) {
+          const found = extractUrlsWithSpans(draft.originalContent);
+          setOldLinks(found);
+          setExtractedSnapshot(draft.originalContent);
+          setHasExtractedOnce(true);
+        }
+      }
+      draftHydratedRef.current = true;
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [userId]);
+
+  // Auto-save local draft while typing (offline-safe)
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    const timer = setTimeout(() => {
+      if (!sessionTitle && !originalContent && !newLinksRaw) {
+        clearDraft(userId);
+      } else {
+        saveDraft(userId, {
+          title: sessionTitle,
+          originalContent,
+          newLinksRaw,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [userId, sessionTitle, originalContent, newLinksRaw]);
 
   const newLinks = useMemo(() => parseNewLinks(newLinksRaw), [newLinksRaw]);
 
@@ -89,7 +174,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
   const newCount = newLinks.length;
   const isCountMatched = oldCount > 0 && oldCount === newCount;
   const hasEmptyOldLink = oldLinks.some((item) => item.url.trim().length === 0);
-  const canReplace = isCountMatched && !isContentStale && !hasEmptyOldLink;
+  const canReplace = isCountMatched && !isContentStale && !hasEmptyOldLink && !savingResult;
 
   const handleExtractLinks = () => {
     if (!originalContent.trim()) {
@@ -125,6 +210,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
   };
 
   const handleLoadSample = () => {
+    setSessionTitle("Deal Hot Shopee 12H Trưa Nay");
     setOriginalContent(SAMPLE_SHOPEE_POST);
     const found = extractUrlsWithSpans(SAMPLE_SHOPEE_POST);
     setOldLinks(found);
@@ -138,13 +224,47 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
     onNotify("info", "Đã tải bài đăng mẫu", "Bạn có thể thử bấm Thay thế Link ngay.");
   };
 
+  const handleSaveTemplate = async () => {
+    if (!originalContent.trim()) {
+      onNotify("error", "Chưa có nội dung để lưu", "Hãy dán nội dung bài đăng trước.");
+      return;
+    }
+
+    const derivedTitle =
+      sessionTitle.trim() ||
+      originalContent
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean)
+        ?.slice(0, 80) ||
+      "Bài viết mẫu Shopee";
+
+    setSavingTemplate(true);
+    try {
+      const saved = await onSaveAsPost(derivedTitle, originalContent);
+      if (saved) {
+        onNotify(
+          "success",
+          saved.pendingSync
+            ? "Đã lưu bài viết tạm (chờ đồng bộ)"
+            : "Đã lưu vào Bài viết đã lưu",
+          saved.title
+        );
+      }
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
   const handleClearOriginal = () => {
+    setSessionTitle("");
     setOriginalContent("");
     setExtractedSnapshot(null);
     setOldLinks([]);
     setHasExtractedOnce(false);
     setEditingId(null);
     setReplaceResult(null);
+    clearDraft(userId);
   };
 
   const handleCopyAllOldLinks = async () => {
@@ -231,7 +351,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
     onNotify("error", `Đã đếm: ${parsed.length} link mới (cần ${oldCount})`, statusText);
   };
 
-  const handleReplace = () => {
+  const handleReplace = async () => {
     if (isContentStale) {
       onNotify(
         "error",
@@ -255,12 +375,14 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
       return;
     }
 
+    setSavingResult(true);
     try {
       const result = replaceLinksInOrder(originalContent, oldLinks, newLinks);
       setReplaceResult(result);
       setPreviewMode("content");
 
-      onSaveHistory({
+      const saved = await onSaveHistory({
+        title: sessionTitle.trim(),
         originalContent,
         oldLinks: oldLinks.map((item) => item.url),
         newLinks,
@@ -270,12 +392,16 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
       onNotify(
         "success",
         `Thay thế thành công ${result.replacements.length} link`,
-        "Kết quả đã được lưu tự động vào Lịch sử."
+        saved.pendingSync
+          ? "Đang ngoại tuyến — đã lưu tạm và sẽ đồng bộ khi có mạng."
+          : "Kết quả đã được đồng bộ lên Supabase."
       );
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Đã xảy ra lỗi khi thay thế link.";
       onNotify("error", "Không thể thay thế link", message);
+    } finally {
+      setSavingResult(false);
     }
   };
 
@@ -337,13 +463,26 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
             Thay thế liên kết Shopee
           </h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Tách URL theo đúng thứ tự xuất hiện và thay thế 1-1 mà không làm thay đổi nội dung bài đăng.
+            Tách URL theo đúng thứ tự xuất hiện, thay thế 1-1 chuẩn xác và tự động đồng bộ lịch sử lên Supabase.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={handleLoadSample}>
             <Sparkles className="h-3.5 w-3.5 text-orange-400" />
             Dán mẫu thử
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleSaveTemplate}
+            disabled={!originalContent.trim() || savingTemplate}
+          >
+            {savingTemplate ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <BookmarkPlus className="h-3.5 w-3.5 text-orange-400" />
+            )}
+            Lưu bài viết mẫu
           </Button>
         </div>
       </div>
@@ -396,11 +535,11 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
               <CardTitle>Nội dung gốc</CardTitle>
             </div>
             <CardDescription>
-              Dán toàn bộ bài đăng Shopee. Dấu câu, emoji, khoảng trắng và xuống dòng được giữ nguyên 100%.
+              Dán toàn bộ bài đăng Shopee. Bản nháp tự động lưu cục bộ khi bạn nhập để tránh mất dữ liệu khi mất mạng.
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {originalContent.length > 0 && (
+            {(originalContent.length > 0 || sessionTitle.length > 0) && (
               <Button variant="ghost" size="sm" onClick={handleClearOriginal}>
                 <Trash2 className="h-3.5 w-3.5" />
                 Xóa
@@ -413,6 +552,13 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
+          <Input
+            value={sessionTitle}
+            onChange={(e) => setSessionTitle(e.target.value)}
+            placeholder="Tên phiên xử lý (tùy chọn — ví dụ: Deal 12H ngày 18/12)"
+            maxLength={200}
+            aria-label="Tên phiên xử lý"
+          />
           <Textarea
             value={originalContent}
             onChange={(e) => setOriginalContent(e.target.value)}
@@ -439,7 +585,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
         </CardContent>
       </Card>
 
-      {/* Section B & C: Danh sách link cũ & Danh sách link mới */}
+      {/* Section B & C */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         {/* Section B: Danh sách link cũ */}
         <Card className="flex flex-col">
@@ -645,7 +791,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
         </Card>
       </div>
 
-      {/* Section D & E: Kiểm tra & Xác nhận thay thế */}
+      {/* Section D & E: Kiểm tra & Xác nhận */}
       <div
         className={cn(
           "flex flex-col gap-4 rounded-xl border p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5",
@@ -669,7 +815,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
             <p className="text-sm font-semibold text-zinc-100">
               {isContentStale
                 ? "Nội dung gốc đã thay đổi sau khi tách link"
-                : canReplace
+                : isCountMatched
                   ? `Số lượng link khớp hoàn toàn (${oldCount} / ${newCount})`
                   : oldCount === 0
                     ? "Chưa sẵn sàng thay thế"
@@ -678,7 +824,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
             <p className="text-xs leading-relaxed text-zinc-400">
               {isContentStale
                 ? "Vui lòng bấm Tách Link lại để đảm bảo vị trí URL trong bài đăng chính xác tuyệt đối."
-                : canReplace
+                : isCountMatched
                   ? "Link cũ thứ 1 → Link mới thứ 1, tiếp tục tuần tự đến hết. Mọi văn bản khác được giữ nguyên."
                   : oldCount === 0
                     ? "Hãy dán bài đăng gốc và bấm Tách Link, sau đó nhập danh sách link mới tương ứng."
@@ -703,8 +849,17 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
             disabled={!canReplace}
             className="w-full sm:w-auto"
           >
-            <ArrowLeftRight className="h-4 w-4" />
-            Thay thế Link
+            {savingResult ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Đang lưu...
+              </>
+            ) : (
+              <>
+                <ArrowLeftRight className="h-4 w-4" />
+                Thay thế Link
+              </>
+            )}
           </Button>
         </div>
       </div>
@@ -722,7 +877,7 @@ export function ReplaceLinksTab({ onSaveHistory, onNotify }: ReplaceLinksTabProp
                 </Badge>
               </div>
               <CardDescription>
-                Kiểm tra lại nội dung và sao chép để đăng ngay. Đã lưu tự động vào Lịch sử.
+                Kiểm tra lại nội dung và sao chép để đăng ngay. Đã lưu tự động vào Lịch sử tài khoản.
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
